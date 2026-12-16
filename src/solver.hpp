@@ -21,6 +21,23 @@
 
 namespace task10 {
 
+using Clock = std::chrono::steady_clock;
+inline double elapsed_since(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now()-start).count();
+}
+
+struct Times {
+    double stencil=0, dot=0, update=0, precondition=0, direction=0, residual=0;
+    double halo=0, collective=0, h2d=0, d2h=0, setup=0, cleanup=0;
+};
+
+struct Timer {
+    double& seconds;
+    Clock::time_point start;
+    explicit Timer(double& value): seconds(value), start(Clock::now()) {}
+    ~Timer() { seconds+=elapsed_since(start); }
+};
+
 constexpr double pi = 3.1415926535897932384626433832795;
 
 struct Grid {
@@ -115,6 +132,7 @@ inline std::array<int, 2> process_grid(int nx, int ny, int processes) {
 
 class Domain {
 public:
+    mutable Times times;
     int rank = 0, size = 1, px = 1, py = 1, cx = 0, cy = 0;
     int nx, ny, sx, sy, stride;
 #ifdef USE_MPI
@@ -164,6 +182,7 @@ public:
     }
     double sum(double x) const {
 #ifdef USE_MPI
+        Timer timer(times.collective);
         double out; MPI_Allreduce(&x, &out, 1, MPI_DOUBLE, MPI_SUM, comm); return out;
 #else
         return x;
@@ -178,6 +197,7 @@ public:
     }
     void exchange(std::vector<double>& v) const {
 #ifdef USE_MPI
+        Timer timer(times.halo);
         // MPI is called only outside OpenMP parallel regions (FUNNELED).
         MPI_Sendrecv(&v[index(1,1)], 1, column, left, 10,
                      &v[index(nx+1,1)], 1, column, right, 10, comm, MPI_STATUS_IGNORE);
@@ -263,6 +283,7 @@ struct System {
     }
     void apply(std::vector<double>& v, std::vector<double>& result) const {
         d.exchange(v);
+        Timer timer(d.times.stencil);
         const double a=1/std::pow(g.hx(),2), c=1/std::pow(g.hy(),2);
 #ifdef _OPENMP
 #pragma omp parallel for collapse(2) schedule(static)
@@ -275,12 +296,14 @@ struct System {
     }
     double dot(const std::vector<double>& x, const std::vector<double>& y) const {
         double value=0;
+        const auto start=Clock::now();
 #ifdef _OPENMP
 #pragma omp parallel for collapse(2) reduction(+:value) schedule(static)
 #endif
         for (int j=1; j<=d.ny; ++j) for (int i=1; i<=d.nx; ++i) {
             const auto k=d.index(i,j); value+=x[k]*y[k];
         }
+        d.times.dot+=elapsed_since(start);
         return d.sum(value);
     }
 };
@@ -307,11 +330,19 @@ inline Solution solve(const System& s, const Options& options, bool record_histo
     const double bnorm=std::sqrt(s.dot(s.b,s.b));
     const double denominator=bnorm>0 ? bnorm : 1;
     auto reset_direction = [&]() {
+        Timer timer(d.times.precondition);
 #ifdef _OPENMP
 #pragma omp parallel for collapse(2) schedule(static)
 #endif
         for(int j=1;j<=d.ny;++j) for(int i=1;i<=d.nx;++i) {
             const auto k=d.index(i,j); z[k]=r[k]/s.diagonal[k]; p[k]=z[k];
+        }
+    };
+    auto true_residual = [&]() {
+        s.apply(out.t,ap);
+        Timer timer(d.times.residual);
+        for(int j=1;j<=d.ny;++j) for(int i=1;i<=d.nx;++i) {
+            const auto k=d.index(i,j); r[k]=s.b[k]-ap[k];
         }
     };
     reset_direction();
@@ -326,6 +357,7 @@ inline Solution solve(const System& s, const Options& options, bool record_histo
             throw std::runtime_error("PCG breakdown: nonpositive curvature or rho");
         const double alpha=rho/curvature;
         double step2=0, residual2=0, energy_sum=0;
+        auto phase=Clock::now();
 #ifdef _OPENMP
 #pragma omp parallel for collapse(2) reduction(+:step2,residual2,energy_sum) schedule(static)
 #endif
@@ -336,6 +368,7 @@ inline Solution solve(const System& s, const Options& options, bool record_histo
             step2+=update*update; residual2+=r[k]*r[k];
             energy_sum+=(s.b[k]+r[k])*out.t[k];
         }
+        d.times.update+=elapsed_since(phase);
         out.step=std::sqrt(area*d.sum(step2));
         out.relative_residual=std::sqrt(d.sum(residual2))/denominator;
         out.energy=-0.5*area*d.sum(energy_sum);
@@ -345,13 +378,12 @@ inline Solution solve(const System& s, const Options& options, bool record_histo
         const double energy_slack=128*std::numeric_limits<double>::epsilon()*(1+std::abs(previous_energy));
         if(out.energy>previous_energy+energy_slack) {
             // Roll back the offending step, rebuild the true residual, restart PCG.
+            phase=Clock::now();
             for(int j=1;j<=d.ny;++j) for(int i=1;i<=d.nx;++i) {
                 const auto k=d.index(i,j); out.t[k]-=alpha*p[k];
             }
-            s.apply(out.t,ap);
-            for(int j=1;j<=d.ny;++j) for(int i=1;i<=d.nx;++i) {
-                const auto k=d.index(i,j); r[k]=s.b[k]-ap[k];
-            }
+            d.times.update+=elapsed_since(phase);
+            true_residual();
             reset_direction(); rho=s.dot(z,r);
             if(++out.restarts>32) throw std::runtime_error("Too many energy restarts");
             continue;
@@ -359,10 +391,7 @@ inline Solution solve(const System& s, const Options& options, bool record_histo
         previous_energy=out.energy;
         bool restart=false;
         if(out.step<options.delta && out.relative_residual<options.rtol) {
-            s.apply(out.t,ap);
-            for(int j=1;j<=d.ny;++j) for(int i=1;i<=d.nx;++i) {
-                const auto k=d.index(i,j); r[k]=s.b[k]-ap[k];
-            }
+            true_residual();
             out.relative_residual=std::sqrt(s.dot(r,r))/denominator;
             if(out.relative_residual<options.rtol) out.converged=true;
             else { restart=true; ++out.restarts; }
@@ -371,34 +400,37 @@ inline Solution solve(const System& s, const Options& options, bool record_histo
             out.history.push_back({iteration,out.step,out.relative_residual,out.energy});
         if(out.converged) break;
         if(restart) { reset_direction(); rho=s.dot(z,r); continue; }
+        phase=Clock::now();
 #ifdef _OPENMP
 #pragma omp parallel for collapse(2) schedule(static)
 #endif
         for(int j=1;j<=d.ny;++j) for(int i=1;i<=d.nx;++i) {
             const auto k=d.index(i,j); z[k]=r[k]/s.diagonal[k];
         }
+        d.times.precondition+=elapsed_since(phase);
         const double next_rho=s.dot(z,r), beta=next_rho/rho;
+        phase=Clock::now();
 #ifdef _OPENMP
 #pragma omp parallel for collapse(2) schedule(static)
 #endif
         for(int j=1;j<=d.ny;++j) for(int i=1;i<=d.nx;++i) {
             const auto k=d.index(i,j); p[k]=z[k]+beta*p[k];
         }
+        d.times.direction+=elapsed_since(phase);
         rho=next_rho;
     }
     const double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     out.seconds=d.maximum(elapsed);
     // Always report the independently recomputed residual, including failed runs.
-    s.apply(out.t,ap);
-    for(int j=1;j<=d.ny;++j) for(int i=1;i<=d.nx;++i) {
-        const auto k=d.index(i,j); r[k]=s.b[k]-ap[k];
-    }
+    true_residual();
     out.relative_residual=std::sqrt(s.dot(r,r))/denominator;
     return out;
 }
 
 inline const char* mode() {
-#if defined(USE_MPI) && defined(_OPENMP)
+#if defined(USE_CUDA)
+    return "mpi_cuda";
+#elif defined(USE_MPI) && defined(_OPENMP)
     return "hybrid";
 #elif defined(USE_MPI)
     return "mpi";
