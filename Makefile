@@ -1,6 +1,6 @@
 CXX = c++
 MPICXX = mpicxx
-CXXFLAGS = -O3 -std=c++17 -Wall -Wextra -Wpedantic
+CXXFLAGS = -O3 -std=c++11 -Wall -Wextra -Wpedantic
 OMPFLAGS = -fopenmp
 CPPFLAGS =
 LDFLAGS =
