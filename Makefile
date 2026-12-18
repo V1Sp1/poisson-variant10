@@ -19,12 +19,12 @@ build:
 
 cuda: build/poisson_cuda
 
-stage4: cuda build/reference build/profile_seq build/profile_omp build/poisson_mpi build/poisson_hybrid build/cores build/compare
+stage4: cuda build/reference build/profile_seq build/profile_omp build/poisson_mpi build/poisson_hybrid build/cores build/compare build/summary
 
 build/reference: stage1/submission/poisson_seq.cpp | build
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-build/profile build/cores: build/%: stage4/%.cpp | build
+build/profile build/cores build/summary: build/%: stage4/%.cpp | build
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 build/profile_%.cpp: stage1/submission/poisson_%.cpp build/profile | build
@@ -80,7 +80,7 @@ test-gpu: cuda build/reference build/compare
 
 clean:
 	$(RM) build/reference build/profile build/profile_seq build/profile_omp build/profile_seq.cpp build/profile_omp.cpp
-	$(RM) build/cores build/compare build/ref.csv build/omp.csv build/hybrid.csv build/odd.csv build/mpi.csv
+	$(RM) build/cores build/compare build/summary build/ref.csv build/omp.csv build/hybrid.csv build/odd.csv build/mpi.csv
 	$(RM) build/reference.csv build/gpu1.csv build/gpu2.csv build/odd-reference.csv build/odd-gpu.csv
 	$(RM) build/poisson_cuda
 	$(RM) build/poisson_seq build/poisson_omp build/poisson_mpi build/poisson_hybrid build/test_core
