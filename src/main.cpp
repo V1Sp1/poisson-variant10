@@ -4,6 +4,12 @@
 
 using namespace task10;
 
+#ifdef USE_CUDA
+namespace task10 {
+Solution solve_gpu(const System&,const Options&,bool);
+}
+#endif
+
 struct Arguments {
     Grid grid;
     Options options;
@@ -67,7 +73,7 @@ void write_solution(const std::string& path,const std::vector<double>& t,const G
     if(!file) throw std::runtime_error("Failed to write solution output");
 }
 
-int run(int argc,char** argv) {
+int run(int argc,char** argv,std::ostringstream& record, Clock::time_point started) {
     const auto args=arguments(argc,argv);
     if(args.help) {
         std::cout<<"Variant 10: -Laplace u=1, u=sin(x+y), x^2+4y^2<1\n"
@@ -88,10 +94,16 @@ int run(int argc,char** argv) {
 #endif
     Domain domain(args.grid);
     domain.barrier();
+    const double initialization=elapsed_since(started);
     const auto start=std::chrono::steady_clock::now();
     System system(args.grid,domain,args.manufactured);
     const double assembly=domain.maximum(std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
+#ifdef USE_CUDA
+    auto result=solve_gpu(system,args.options,!args.history.empty());
+#else
     auto result=solve(system,args.options,!args.history.empty());
+#endif
+    const Times times=domain.times;
     const double total=domain.maximum(std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
     double minw=std::numeric_limits<double>::infinity(), maxw=-minw, integral=0, error2=0, error_max=0;
     double domain_area=0;
@@ -117,6 +129,12 @@ int run(int argc,char** argv) {
         auto global=domain.gather(result.t,args.grid);
         if(domain.rank==0) write_solution(args.solution,global,args.grid);
     }
+    double phases[]={times.stencil,times.dot,times.update,times.precondition,times.direction,
+                     times.residual,times.halo,times.collective,times.h2d,times.d2h,
+                     times.setup,times.cleanup,initialization};
+    const char* names[]={"stencil","dot","update","precondition","direction","residual",
+                         "halo","collective","h2d","d2h","setup","cleanup","initialization"};
+    for(double& phase:phases) phase=domain.maximum(phase);
     if(domain.rank==0) {
         if(!args.history.empty()) {
             std::ofstream file(args.history);
@@ -126,7 +144,7 @@ int run(int argc,char** argv) {
                 file<<row.iteration<<','<<row.step<<','<<row.relative_residual<<','<<row.energy<<'\n';
             if(!file) throw std::runtime_error("Failed to write history output");
         }
-        std::cout<<std::setprecision(17)
+        record<<std::setprecision(17)
             <<"{\"mode\":\""<<mode()<<"\",\"M\":"<<args.grid.m<<",\"N\":"<<args.grid.n
             <<",\"compiler_version\":\""<<__VERSION__<<"\""
             <<",\"processes\":"<<domain.size<<",\"threads\":"<<threads
@@ -142,12 +160,15 @@ int run(int argc,char** argv) {
             <<",\"min_w\":"<<minw<<",\"max_w\":"<<maxw<<",\"integral_w\":"<<integral
             <<",\"manufactured\":"<<(args.manufactured ? "true" : "false")
             <<",\"error_l2\":"<<std::sqrt(error2)<<",\"error_max\":"<<error_max
-            <<",\"converged\":"<<(result.converged ? "true" : "false")<<"}\n";
+            <<",\"converged\":"<<(result.converged ? "true" : "false");
+        for(std::size_t k=0;k<sizeof(phases)/sizeof(double);++k)
+            record<<",\""<<names[k]<<"_seconds\":"<<phases[k];
     }
     return result.converged ? 0 : 2;
 }
 
 int main(int argc,char** argv) {
+    const auto started=Clock::now();
 #if defined(USE_MPI) && defined(_OPENMP)
     int provided;
     MPI_Init_thread(&argc,&argv,MPI_THREAD_FUNNELED,&provided);
@@ -159,7 +180,8 @@ int main(int argc,char** argv) {
     MPI_Init(&argc,&argv);
 #endif
     int code=0;
-    try { code=run(argc,argv); }
+    std::ostringstream record;
+    try { code=run(argc,argv,record,started); }
     catch(const std::exception& error) {
         std::cerr<<"Error: "<<error.what()<<'\n';
 #ifdef USE_MPI
@@ -167,8 +189,13 @@ int main(int argc,char** argv) {
 #endif
         code=1;
     }
+    const auto finishing=Clock::now();
 #ifdef USE_MPI
     MPI_Finalize();
 #endif
+    if(!record.str().empty())
+        std::cout<<record.str()<<std::setprecision(17)
+                 <<",\"finalize_seconds\":"<<elapsed_since(finishing)
+                 <<",\"wall_seconds\":"<<elapsed_since(started)<<"}\n";
     return code;
 }
