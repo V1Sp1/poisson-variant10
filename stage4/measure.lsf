@@ -1,0 +1,58 @@
+#!/bin/bash
+#BSUB -J v10_gpu_times
+#BSUB -q short
+#BSUB -n 20
+#BSUB -R "span[hosts=1]"
+#BSUB -gpu "num=2:mode=exclusive_process"
+#BSUB -W 00:29
+#BSUB -o times.%J.out
+#BSUB -e times.%J.err
+set -eo pipefail
+source /polusfs/setenv/setup.SMPI
+out=times-${LSB_JOBID:?}
+mkdir "$out"
+sha256sum code.tar build/poisson_cuda build/poisson_mpi build/poisson_hybrid build/profile_seq build/profile_omp
+export OMP_DYNAMIC=FALSE OMP_WAIT_POLICY=PASSIVE
+unset OMP_PLACES OMP_PROC_BIND GOMP_CPU_AFFINITY V10_TEST_SHARE_GPU
+nvidia-smi -L
+args=(--M 1024 --N 1536)
+cores=$(build/cores)
+read -ra ids <<< "$cores"
+if (( ${#ids[@]} != 20 )); then echo "Expected 20 physical cores, got $cores" >&2; exit 1; fi
+echo "Physical cores: $cores"
+run() {
+    local mode=$1 round=$2
+    local prefix="$out/$round-$mode"
+    echo "RUN $mode $round $(date +%s)"
+    case "$mode" in
+      seq) mpiexec -np 1 --bind-to core build/profile_seq "${args[@]}" ;;
+      omp) GOMP_CPU_AFFINITY="$cores" build/profile_omp --threads 20 "${args[@]}" ;;
+      mpi) mpiexec -np 20 --bind-to core --map-by core build/poisson_mpi "${args[@]}" ;;
+      hybrid) mpiexec -np 20 --bind-to core --map-by core build/poisson_hybrid --threads 8 "${args[@]}" ;;
+      gpu1|gpu2)
+        nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used --format=csv,noheader,nounits -lms 200 > "$prefix.gpu" &
+        local monitor=$!
+        trap 'kill "$monitor" 2>/dev/null || true' EXIT
+        mpiexec -np "${mode#gpu}" --bind-to core build/poisson_cuda "${args[@]}"
+        kill "$monitor" 2>/dev/null || true
+        wait "$monitor" || true
+        trap - EXIT
+        ;;
+    esac > "$prefix.json"
+    cat "$prefix.json"
+    grep -q '"converged":true' "$prefix.json"
+}
+build/reference --solution "$out/ref.csv" > "$out/ref.log"
+build/profile_seq --solution "$out/timed.csv" > "$out/timed.log"
+cmp "$out/ref.csv" "$out/timed.csv"
+for p in 1 2; do
+    mpiexec -np "$p" build/poisson_cuda --solution "$out/check$p.csv" > "$out/check$p.log"
+    build/compare 80 80 "$out/ref.csv" "$out/check$p.csv"
+done
+modes=(gpu1 gpu2 mpi omp hybrid seq)
+for round in 0 1 2 3; do
+    for ((k=0;k<6;k++)); do
+        run "${modes[(k+round*2)%6]}" "$round"
+    done
+done
+echo MEASUREMENTS_PASS

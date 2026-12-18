@@ -3,4 +3,5 @@
 *.hpp text eol=lf
 *.cu text eol=lf
 *.sh text eol=lf
+*.lsf text eol=lf
 Makefile text eol=lf

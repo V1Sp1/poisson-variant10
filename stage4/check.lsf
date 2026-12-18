@@ -1,0 +1,21 @@
+#!/bin/bash
+#BSUB -J v10_gpu_check
+#BSUB -q short
+#BSUB -n 2
+#BSUB -R "span[hosts=1]"
+#BSUB -gpu "num=2:mode=exclusive_process"
+#BSUB -W 00:05
+#BSUB -o check.%J.out
+#BSUB -e check.%J.err
+set -eo pipefail
+source /polusfs/setenv/setup.SMPI
+out=check-${LSB_JOBID:?}
+mkdir "$out"
+sha256sum code.tar build/poisson_cuda build/reference
+nvidia-smi -L
+build/reference --M 80 --N 80 --solution "$out/ref.csv"
+for ranks in 1 2; do
+    mpiexec -np "$ranks" build/poisson_cuda --M 80 --N 80 --solution "$out/$ranks.csv"
+    build/compare 80 80 "$out/ref.csv" "$out/$ranks.csv"
+done
+echo GPU_CHECK_PASS
